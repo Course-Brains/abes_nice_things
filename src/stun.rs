@@ -4,25 +4,32 @@ use crate::from_binary::Result;
 use crate::from_binary::err;
 use std::io::ErrorKind;
 use std::io::Read;
-use std::io::Write;
 use std::net::UdpSocket;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 const MAX_PACKET_SIZE: usize = 1028;
 pub fn test() {
-    let errors = std::sync::Mutex::new(std::collections::HashSet::new());
-    let progress_bar = ProgressBar::new(0_usize, 272, 100)
-        .supplementary_newline(true)
-        .amount_done(true)
-        .rate(Some(crate::progress_bar::Rate::Absolute))
-        .eta(true)
-        .timer(crate::progress_bar::Timer::Mean)
-        .percent_done(true)
-        .auto_update(std::time::Duration::from_secs(1));
+    //let errors = std::sync::Mutex::new(std::collections::HashSet::new());
+    /*let progress_bar = ProgressBar::new(0_usize, 272, 100)
+    .supplementary_newline(true)
+    .amount_done(true)
+    .rate(Some(crate::progress_bar::Rate::Absolute))
+    .eta(true)
+    .timer(crate::progress_bar::Timer::Mean)
+    .percent_done(true)
+    .auto_update(std::time::Duration::from_secs(1));*/
     let servers = std::fs::read_to_string("stun_servers").unwrap();
     let servers = servers.split('\n').filter(|s| !s.is_empty());
-    std::thread::scope(|spawner| {
+    let mut count = 0;
+    let mut total = 0;
+    for server in servers {
+        println!("{server}:");
+        let _ = testing(server, &mut count);
+        total += 1;
+    }
+    println!("{count}/{total} servers gave ");
+    /*std::thread::scope(|spawner| {
         let mut handles = Vec::with_capacity(272);
         for server in servers {
             let server = server.to_string();
@@ -46,25 +53,52 @@ pub fn test() {
     progress_bar.finish().unwrap().clear();
     for error in errors.lock().unwrap().iter() {
         println!("{error}\n");
-    }
+    }*/
 }
 
-fn testing(server: &str) -> Result<()> {
-    let mut socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+pub fn testing(server: &str, count: &mut usize) -> Result<()> {
+    let mut socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 12345)).unwrap();
     socket.connect(server)?;
     //socket
     //    .connect(std::net::SocketAddr::from(([23, 21, 150, 121], 3478)))
     //    .unwrap();
-    stun(&mut socket)
+    stun(&mut socket, count)?;
+    Ok(())
 }
 
-fn stun(socket: &mut UdpSocket) -> Result<()> {
-    //println!("Starting STUN exchange");
+fn stun(socket: &mut UdpSocket, count: &mut usize) -> Result<(Vec<u8>, u16)> {
     let header = Header::new(MessageClass::Request, MessageMethod::Binding, 0);
     let mut karn = KarnState::new();
     let response = exchange(socket, &mut karn, header, &[])?;
-    let response_header = Header::from_data(*((*response)[0..20]).as_array().unwrap())?;
-    Ok(())
+    let (header, attributes) = bytes_to_data(&response)?;
+    let address = [0; 4];
+    let port = 0;
+    for attribute in attributes.into_iter() {
+        if let Attribute::MappedAddress {
+            family: attributes::MappedAddressFamily::IPv4(address),
+            port,
+        }
+        | Attribute::XorMappedAddress {
+            family: attributes::MappedAddressFamily::IPv4(address),
+            port,
+        } = attribute
+        {
+            println!("Got pair: {address:?}, {port}");
+        }
+        if let Attribute::XorMappedAddress {
+            family: attributes::MappedAddressFamily::IPv4(address),
+            port,
+        } = attribute
+        {
+            *count += 1;
+            return Ok((address.to_vec(), port));
+        }
+    }
+    if address == [0; 4] {
+        return err(ErrorKind::NotFound, "Could not get address infomation");
+    }
+    *count += 1;
+    Ok((address.to_vec(), port))
 }
 
 /// Exchange two packets between this computer and the recipient using karn's algorithm to handle
@@ -90,7 +124,11 @@ fn exchange(
     let start = std::time::Instant::now();
     'back_off: while let Some(timeout) = karn.get_timeout() {
         socket.set_read_timeout(Some(timeout))?;
-        socket.send(data)?;
+        let mut packet: MaxVec<u8, 1028> = MaxVec::new();
+        for byte in header.assemble().iter().chain(data.iter()) {
+            packet.push(*byte).unwrap();
+        }
+        socket.send(packet.as_slice())?;
         let buf = loop {
             let mut buf = MaxVec::new();
             assert!(buf.is_empty());
@@ -101,6 +139,7 @@ fn exchange(
             match status {
                 Ok(written) => unsafe { buf.set_len(written) },
                 Err(error) => {
+                    // Timing out gives either of these depending on the system
                     if error.kind() == ErrorKind::TimedOut || error.kind() == ErrorKind::WouldBlock
                     {
                         karn.log_retransmit();
@@ -109,10 +148,13 @@ fn exchange(
                 }
             }
             if buf.len() < 20 {
-                return err(ErrorKind::InvalidData, "Invalid header(too small)");
+                return err(
+                    ErrorKind::InvalidData,
+                    format!("Too small header: {:?}", buf.as_slice()),
+                );
             }
             if let Ok(packet_header) = Header::from_data(*((*buf)[0..20]).as_array().unwrap())
-                && packet_header.transaction_id != header.transaction_id
+                && packet_header.transaction_id == header.transaction_id
             {
             } else {
                 eprintln!("recieved wrong packet");
@@ -129,6 +171,23 @@ fn exchange(
 
     err(ErrorKind::TimedOut, "Exceded maximum retries allowed")
 }
+// Only will include parsable attributes and will ignore all others
+fn bytes_to_data(bytes: &[u8]) -> Result<(Header, Vec<Attribute>)> {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+        return err(ErrorKind::InvalidData, "Invalid packet given as bytes");
+    }
+    let header = Header::from_data(*bytes[0..20].as_array().unwrap())?;
+    let mut attributes = Vec::new();
+    let mut index = 20;
+    while index + 1 < bytes.len() {
+        let (attribute, bytes_used) = Attribute::from_bytes(&bytes[index..], &header);
+        if let Ok(attribute) = attribute {
+            attributes.push(attribute);
+        }
+        index += bytes_used;
+    }
+    Ok((header, attributes))
+}
 
 struct KarnState {
     round_trip_time_estimate: Duration,
@@ -138,7 +197,7 @@ struct KarnState {
 impl KarnState {
     const ALPHA: f32 = 0.875;
     const BETA: f32 = 2.0;
-    const TIMEOUT_THRESHOLD: u16 = 7;
+    const TIMEOUT_THRESHOLD: u16 = 4;
     fn new() -> KarnState {
         KarnState {
             // Default timeout of 1 second as described by RFC-6298
@@ -471,6 +530,166 @@ impl Attribute {
 
         Ok(out)
     }
+    fn from_bytes(bytes: &[u8], header: &Header) -> (Result<Attribute>, usize) {
+        if bytes.len() < 4 {
+            return (err(ErrorKind::InvalidData, "Attribute too small"), 4);
+        }
+        // first we check the first bytes to see what attribute it is
+        let attribute_id = u16::from_be_bytes(*bytes[0..2].as_array().unwrap());
+        let data_len = u16::from_be_bytes(*bytes[2..4].as_array().unwrap());
+        let bytes_used = 4 + data_len as usize;
+        if bytes.len() < 4 + data_len as usize {
+            return (
+                err(ErrorKind::InvalidData, "Attribute too small"),
+                bytes_used,
+            );
+        }
+        match attribute_id {
+            // Mapped address
+            0x0001 => {
+                // Do we even have enough data for the header
+                if data_len < 4 {
+                    return (
+                        err(
+                            ErrorKind::InvalidData,
+                            "Not enough bytes for mapped address header",
+                        ),
+                        bytes_used,
+                    );
+                }
+                // First byte is always 0
+                if bytes[4] != 0 {
+                    return (
+                        err(
+                            ErrorKind::InvalidData,
+                            "First byte of mapped address attribute was not 0",
+                        ),
+                        bytes_used,
+                    );
+                }
+                let port = u16::from_be_bytes(*bytes[6..8].as_array().unwrap());
+                match bytes[5] {
+                    // IPv4
+                    0x01 => {
+                        // 4 from family and port, 4 from the address
+                        if data_len != 8 {
+                            return (
+                                err(
+                                    ErrorKind::InvalidData,
+                                    "Too few bytes given for IPv4 address",
+                                ),
+                                bytes_used,
+                            );
+                        }
+                        return (
+                            Ok(Attribute::MappedAddress {
+                                family: attributes::MappedAddressFamily::IPv4(
+                                    *bytes[8..12].as_array().unwrap(),
+                                ),
+                                port,
+                            }),
+                            bytes_used,
+                        );
+                    }
+                    // IPv6
+                    0x02 => {
+                        // Same as above but with 16 byte address
+                        if data_len < 20 {
+                            return (
+                                err(
+                                    ErrorKind::InvalidData,
+                                    "Too few bytes given for IPv6 address",
+                                ),
+                                bytes_used,
+                            );
+                        }
+                        return (
+                            Ok(Attribute::MappedAddress {
+                                family: attributes::MappedAddressFamily::IPv6(
+                                    *bytes[8..24].as_array().unwrap(),
+                                ),
+                                port,
+                            }),
+                            bytes_used,
+                        );
+                    }
+                    _ => {
+                        return (
+                            err(
+                                ErrorKind::InvalidData,
+                                "address family was neither v4 nor v6",
+                            ),
+                            bytes_used,
+                        );
+                    }
+                }
+            }
+            // Username
+            //0x0006 => {}
+            // Message integrity
+            //0x0008 => {}
+            // Error code
+            0x0009 => todo!(),
+            // Unknown attributes
+            0x000A => todo!(),
+            // Realm
+            //0x0014 => {}
+            // Nonce
+            //0x0015 => {}
+            // xor mapped address
+            0x0020 => {
+                if data_len < 4 {
+                    return (
+                        err(
+                            ErrorKind::InvalidData,
+                            "Not enough bytes for mapped address header",
+                        ),
+                        bytes_used,
+                    );
+                }
+                // First byte is always 0
+                if bytes[4] != 0 {
+                    return (
+                        err(
+                            ErrorKind::InvalidData,
+                            "First byte of mapped address attribute was not 0",
+                        ),
+                        bytes_used,
+                    );
+                }
+                let xport = u16::from_be_bytes(*bytes[6..8].as_array().unwrap());
+                let port = u16::from_be_bytes([
+                    xport.to_be_bytes()[0] ^ Header::MAGIC_COOKIE[0],
+                    xport.to_be_bytes()[1] ^ Header::MAGIC_COOKIE[1],
+                ]);
+                if bytes[5] == 0x01 {
+                    let xaddress = *bytes[8..12].as_array().unwrap();
+                    let mut address = xaddress;
+                    for index in 0..4 {
+                        address[index] ^= Header::MAGIC_COOKIE[index];
+                    }
+                    return (
+                        Ok(Attribute::XorMappedAddress {
+                            family: attributes::MappedAddressFamily::IPv4(address),
+                            port,
+                        }),
+                        bytes_used,
+                    );
+                } else {
+                    todo!("Haven't made v6 yet")
+                }
+            }
+            _ => {
+                return (
+                    err(
+                        ErrorKind::Unsupported,
+                        format!("Unrecognized attribute id: {attribute_id:x}"),
+                    ),
+                    bytes_used,
+                );
+            }
+        }
+    }
 }
 mod attributes {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -479,7 +698,7 @@ mod attributes {
         IPv6([u8; 16]),
     }
     impl MappedAddressFamily {
-        pub fn get_family(&self) -> u8 {
+        pub const fn get_family(&self) -> u8 {
             match self {
                 Self::IPv4(_) => 0x01,
                 Self::IPv6(_) => 0x02,
