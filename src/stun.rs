@@ -1,104 +1,191 @@
 use crate::MaxVec;
-use crate::ProgressBar;
 use crate::from_binary::Result;
 use crate::from_binary::err;
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
+use std::net::SocketAddr;
+use std::net::ToSocketAddrs;
 use std::net::UdpSocket;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 const MAX_PACKET_SIZE: usize = 1028;
-pub fn test() {
-    //let errors = std::sync::Mutex::new(std::collections::HashSet::new());
-    /*let progress_bar = ProgressBar::new(0_usize, 272, 100)
-    .supplementary_newline(true)
-    .amount_done(true)
-    .rate(Some(crate::progress_bar::Rate::Absolute))
-    .eta(true)
-    .timer(crate::progress_bar::Timer::Mean)
-    .percent_done(true)
-    .auto_update(std::time::Duration::from_secs(1));*/
-    let servers = std::fs::read_to_string("stun_servers").unwrap();
-    let servers = servers.split('\n').filter(|s| !s.is_empty());
-    let mut count = 0;
-    let mut total = 0;
-    for server in servers {
-        println!("{server}:");
-        let _ = testing(server, &mut count);
-        total += 1;
-    }
-    println!("{count}/{total} servers gave ");
-    /*std::thread::scope(|spawner| {
-        let mut handles = Vec::with_capacity(272);
-        for server in servers {
-            let server = server.to_string();
-            let errors = &errors;
-            let progress_bar = &progress_bar;
-            handles.push(spawner.spawn(move || {
-                match testing(server.as_str()) {
-                    Ok(_) => panic!("WE HAD A SUCCESS WITH {server}!!!!!!!"),
-                    Err(error) => {
-                        std::fs::write(format!("logs/{server}"), error.to_string()).unwrap();
-                        errors.lock().unwrap().insert(error.to_string());
-                    }
+const STUN_DIRECTORY: &str = "~/abes_nice_things/stun";
+// Priority of servers is:
+//  1) unknown
+//  2) known good
+//  3) known bad (stun error recieved)
+//  4) known bad (dns fail)
+//  5) known bad (timeout)
+const UNKNOWN_FILE: &str = "~/abes_nice_things/stun/unknown";
+const GOOD_FILE: &str = "~/abes_nice_things/stun/good";
+const STUN_ERROR_FILE: &str = "~/abes_nice_things/stun/stun_error";
+const DNS_FAIL_FILE: &str = "~/abes_nice_things/stun/dns_fail";
+const TIMEOUT_FILE: &str = "~/abes_nice_things/stun/timeout";
+
+/// Run stun on multiple servers prioritizing historically faster ones and recategorizing the ones
+/// tried. Will run until the given number of consequtive given socket addresses are in agreement
+/// (ignoring no responses)
+pub fn stun(socket: &mut UdpSocket, consequtive_agreement_required: usize) -> Result<SocketAddr> {
+    // First we create the directory if needed
+    std::fs::create_dir_all(STUN_DIRECTORY)?;
+
+    let open = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .append(false)
+        .clone();
+    let mut file = open.clone().open(UNKNOWN_FILE)?;
+    let mut file_discriminant = ServerCategory::Unknown;
+
+    let mut found_socket_addr = None;
+    let mut agreement_count = 0;
+
+    loop {
+        let server = loop {
+            file.lock()?;
+            // both \n and start of file need to be treated as delimiters
+            let mut server = Vec::new();
+            let mut buf = [0];
+
+            let len = file.metadata()?.len();
+            if len <= 1 {
+                break server;
+            }
+            file.seek(SeekFrom::Start(len - 2))?;
+            file.read_exact(&mut buf)?;
+            file.set_len(len - 1)?;
+            if buf[0] == b'\n' {
+                break server;
+            }
+            server.push(buf[0]);
+        };
+        file.unlock()?;
+        if server.len() <= 1 {
+            // we could not find what we needed in this priority, go to the next
+            if let Some(new_disc) = file_discriminant.next_lower_priority() {
+                file_discriminant = new_disc;
+            } else {
+                break err(ErrorKind::NotFound, "Could not get external socket address");
+            }
+            file = open.open(file_discriminant.path())?;
+        }
+        let Ok(server) = String::from_utf8(server) else {
+            return err(ErrorKind::InvalidData, "Non utf8 server found in file");
+        };
+
+        // we need to try the server and figure out which file to put it in
+        let new_category = match try_stun_server(socket, &server) {
+            Ok(socket_addr) => {
+                if Some(socket_addr) != found_socket_addr {
+                    found_socket_addr = Some(socket_addr);
+                    agreement_count = 0;
+                } else {
+                    agreement_count += 1;
                 }
-                progress_bar.add(1);
-            }));
+                if agreement_count > consequtive_agreement_required {
+                    return Ok(socket_addr);
+                } else {
+                    ServerCategory::Good
+                }
+            }
+            Err(error) => {
+                // We need to get the file to put the server in
+                match error.kind() {
+                    // If stun fails in a normal way then it will give not found
+                    ErrorKind::NotFound => ServerCategory::StunError,
+                    // Timeout and all other errors will be put in the timeout file as it is the
+                    // lowest priority. This way we never lose a server.
+                    ErrorKind::TimedOut | _ => ServerCategory::TimeoutFail,
+                    // Not sure what dns failure uses
+                }
+            }
+        };
+        let mut new_file = open.clone().append(true).open(new_category.path())?;
+        new_file.lock()?;
+        writeln!(new_file, "{}", server)?;
+        new_file.unlock()?;
+
+        if agreement_count > consequtive_agreement_required {
+            return Ok(found_socket_addr.unwrap());
         }
-        for handle in handles.into_iter() {
-            handle.join().unwrap();
-        }
-    });
-    progress_bar.finish().unwrap().clear();
-    for error in errors.lock().unwrap().iter() {
-        println!("{error}\n");
-    }*/
+    }
 }
 
-pub fn testing(server: &str, count: &mut usize) -> Result<()> {
-    let mut socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 12345)).unwrap();
-    socket.connect(server)?;
-    //socket
-    //    .connect(std::net::SocketAddr::from(([23, 21, 150, 121], 3478)))
-    //    .unwrap();
-    stun(&mut socket, count)?;
-    Ok(())
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum ServerCategory {
+    Unknown,
+    Good,
+    StunError,
+    DNSFail,
+    TimeoutFail,
+}
+impl ServerCategory {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Unknown => UNKNOWN_FILE,
+            Self::Good => GOOD_FILE,
+            Self::StunError => STUN_ERROR_FILE,
+            Self::DNSFail => DNS_FAIL_FILE,
+            Self::TimeoutFail => TIMEOUT_FILE,
+        }
+    }
+    const fn next_lower_priority(self) -> Option<Self> {
+        Some(match self {
+            Self::Unknown => Self::Good,
+            Self::Good => Self::StunError,
+            Self::StunError => Self::DNSFail,
+            Self::DNSFail => Self::TimeoutFail,
+            Self::TimeoutFail => return None,
+        })
+    }
 }
 
-fn stun(socket: &mut UdpSocket, count: &mut usize) -> Result<(Vec<u8>, u16)> {
+/// Currently does not allow v6 addresses
+pub fn try_stun_server<A: ToSocketAddrs>(socket: &mut UdpSocket, server: A) -> Result<SocketAddr> {
+    let reset_timeout = socket.read_timeout()?;
     let header = Header::new(MessageClass::Request, MessageMethod::Binding, 0);
     let mut karn = KarnState::new();
-    let response = exchange(socket, &mut karn, header, &[])?;
-    let (header, attributes) = bytes_to_data(&response)?;
-    let address = [0; 4];
-    let port = 0;
+    let response = exchange(
+        socket,
+        &mut karn,
+        header,
+        &[],
+        server.to_socket_addrs()?.next().unwrap(),
+    )?;
+    let (_header, attributes) = bytes_to_data(&response)?;
+
+    // Get the address from the attributes if it is available. If xor address is available then use
+    // that, if it isn't then use regular address, if neither then Err
+    let mut address = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut port = 0;
     for attribute in attributes.into_iter() {
-        if let Attribute::MappedAddress {
-            family: attributes::MappedAddressFamily::IPv4(address),
-            port,
-        }
-        | Attribute::XorMappedAddress {
-            family: attributes::MappedAddressFamily::IPv4(address),
-            port,
+        if let Attribute::XorMappedAddress { family, port } = attribute {
+            socket.set_read_timeout(reset_timeout);
+            return Ok(SocketAddr::new(family, port));
+        } else if let Attribute::MappedAddress {
+            family,
+            port: new_port,
         } = attribute
         {
-            println!("Got pair: {address:?}, {port}");
-        }
-        if let Attribute::XorMappedAddress {
-            family: attributes::MappedAddressFamily::IPv4(address),
-            port,
-        } = attribute
-        {
-            *count += 1;
-            return Ok((address.to_vec(), port));
+            address = family;
+            port = new_port
         }
     }
-    if address == [0; 4] {
+    socket.set_read_timeout(reset_timeout)?;
+    if address.is_unspecified() {
         return err(ErrorKind::NotFound, "Could not get address infomation");
     }
-    *count += 1;
-    Ok((address.to_vec(), port))
+    Ok(SocketAddr::new(address, port))
 }
 
 /// Exchange two packets between this computer and the recipient using karn's algorithm to handle
@@ -108,6 +195,7 @@ fn exchange(
     karn: &mut KarnState,
     header: Header,
     data: &[u8],
+    server: SocketAddr,
 ) -> Result<MaxVec<u8, MAX_PACKET_SIZE>> {
     let mut packet = Vec::from(header.assemble());
     packet.extend_from_slice(data);
@@ -128,7 +216,7 @@ fn exchange(
         for byte in header.assemble().iter().chain(data.iter()) {
             packet.push(*byte).unwrap();
         }
-        socket.send(packet.as_slice())?;
+        socket.send_to(packet.as_slice(), &server)?;
         let buf = loop {
             let mut buf = MaxVec::new();
             assert!(buf.is_empty());
@@ -412,7 +500,7 @@ impl MessageMethod {
 
 enum Attribute {
     MappedAddress {
-        family: attributes::MappedAddressFamily,
+        family: IpAddr,
         port: u16,
     },
     Username,
@@ -428,7 +516,7 @@ enum Attribute {
     Realm,
     Nonce,
     XorMappedAddress {
-        family: attributes::MappedAddressFamily,
+        family: IpAddr,
         port: u16,
     },
 }
@@ -456,13 +544,22 @@ impl Attribute {
                 // first byte is 0
                 out.push(0);
                 // second is the family
-                out.push(family.get_family());
+                if family.is_ipv4() {
+                    out.push(0x01);
+                } else if family.is_ipv6() {
+                    out.push(0x02)
+                } else {
+                    unimplemented!()
+                }
                 // third and fourth are the port
                 let port = port.to_be_bytes();
                 out.push(port[0]);
                 out.push(port[1]);
                 // with the address slapped on the back
-                out.extend_from_slice(family.get_data());
+                match family {
+                    IpAddr::V4(addr) => out.extend_from_slice(addr.octets().as_slice()),
+                    IpAddr::V6(addr) => out.extend_from_slice(addr.octets().as_slice()),
+                }
             }
             Self::ErrorCode {
                 code_class,
@@ -499,8 +596,14 @@ impl Attribute {
             Self::XorMappedAddress { family, port } => {
                 //first byte is 0
                 out.push(0);
-                // second is the famil
-                out.push(family.get_family());
+                // second is the family
+                if family.is_ipv4() {
+                    out.push(0x01);
+                } else if family.is_ipv6() {
+                    out.push(0x02)
+                } else {
+                    unimplemented!()
+                }
                 // next two are the xport which is made by xoring the port with the first two bytes
                 // of the magic cookie
                 let port = port.to_be_bytes();
@@ -508,11 +611,22 @@ impl Attribute {
                 out.push(port[1] ^ Header::MAGIC_COOKIE[1]);
                 // remaining are the xaddress which is address xored with the concatenation of the
                 // magic cookie and the transaction id
-                let data = family.get_data();
+                let v4;
+                let v6;
+                let data = match family {
+                    IpAddr::V4(addr) => {
+                        v4 = addr.octets();
+                        v4.as_slice()
+                    }
+                    IpAddr::V6(addr) => {
+                        v6 = addr.octets();
+                        v6.as_slice()
+                    }
+                };
                 for i in 0..4 {
                     out.push(data[i] ^ Header::MAGIC_COOKIE[i]);
                 }
-                if data.len() == 16 {
+                if family.is_ipv6() {
                     for i in 0..12 {
                         out.push(data[i + 4] ^ header.transaction_id[i]);
                     }
@@ -583,9 +697,9 @@ impl Attribute {
                         }
                         return (
                             Ok(Attribute::MappedAddress {
-                                family: attributes::MappedAddressFamily::IPv4(
+                                family: IpAddr::V4(Ipv4Addr::from_octets(
                                     *bytes[8..12].as_array().unwrap(),
-                                ),
+                                )),
                                 port,
                             }),
                             bytes_used,
@@ -605,9 +719,9 @@ impl Attribute {
                         }
                         return (
                             Ok(Attribute::MappedAddress {
-                                family: attributes::MappedAddressFamily::IPv6(
+                                family: IpAddr::V6(Ipv6Addr::from_octets(
                                     *bytes[8..24].as_array().unwrap(),
-                                ),
+                                )),
                                 port,
                             }),
                             bytes_used,
@@ -670,7 +784,7 @@ impl Attribute {
                     }
                     return (
                         Ok(Attribute::XorMappedAddress {
-                            family: attributes::MappedAddressFamily::IPv4(address),
+                            family: IpAddr::V4(Ipv4Addr::from_octets(address)),
                             port,
                         }),
                         bytes_used,
@@ -688,6 +802,15 @@ impl Attribute {
                     bytes_used,
                 );
             }
+        }
+    }
+    fn as_socket_addr(&self) -> Option<SocketAddr> {
+        if let Attribute::MappedAddress { family, port }
+        | Attribute::XorMappedAddress { family, port } = self
+        {
+            Some(SocketAddr::new(*family, *port))
+        } else {
+            None
         }
     }
 }
